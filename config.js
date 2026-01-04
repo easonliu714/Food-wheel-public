@@ -33,9 +33,9 @@ window.defaultKeywordDict = {
     dinner: "火鍋 燒肉 餐廳 小吃",            // 涵蓋：晚餐聚會熱門的火鍋與燒肉
     late_night: "宵夜 居酒屋 滷味 炸物",     // 涵蓋：炸物攤(關鍵!)、清粥小菜、喝酒處
     noodles_rice: "麵店 飯館 小吃",       // 涵蓋：牛肉麵、炒飯、傳統小吃店
-    western_steak: "牛排 義式料理 漢堡",  // 涵蓋：排餐、義大利麵、美式漢堡
-    dessert: "冰品 豆花 蛋糕",            // 涵蓋：剉冰、傳統豆花、西式甜點
-    all: "美食 餐廳 小吃"                // 廣泛搜尋
+    western_steak: "牛排 義式料理 漢堡 異國料理",  // 涵蓋：排餐、義大利麵、美式漢堡
+    dessert: "冰品 豆花 蛋糕 甜點",            // 涵蓋：剉冰、傳統豆花、西式甜點
+    all: "美食 餐廳 小吃 料理"                // 廣泛搜尋
 };
 
 window.activeKeywordDict = { ...window.defaultKeywordDict };
