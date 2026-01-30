@@ -5,6 +5,14 @@ window.onload = () => {
     try {
         console.log("Window loaded. Starting initialization...");
 
+        /* >>> 修改起始點：加入變數安全檢查與 Brave 瀏覽器診斷 >>> */
+        // 防止 config.js 載入順序問題或被瀏覽器過濾
+        window.eliminatedIds = window.eliminatedIds || new Set();
+        window.hitCounts = window.hitCounts || {};
+        window.userRatings = window.userRatings || {};
+        window.allSearchResults = window.allSearchResults || [];
+        window.activeKeywordDict = window.activeKeywordDict || {};
+        /* <<< 修改結束點 <<< */
         window.canvas = document.getElementById('wheel');
         if(window.canvas) window.ctx = window.canvas.getContext('2d');
         window.menuCanvas = document.getElementById('menuWheel');
@@ -63,7 +71,14 @@ window.onload = () => {
 
     } catch (err) {
         console.error("Initialization Crash:", err);
-        alert("程式初始化失敗：" + err.message);
+        /* >>> 修改起始點：優化錯誤提示訊息 >>> */
+        let errorMsg = "程式初始化失敗：" + err.message;
+        // 針對 Brave 瀏覽器用戶的特別提醒
+        if (navigator.userAgent.includes("Brave")) {
+            errorMsg += "\n\n(偵測到您使用 Brave 瀏覽器，若持續報錯，請嘗試關閉本頁面的「隱私盾 Shields」功能後重試)";
+        }
+        alert(errorMsg);
+        /* <<< 修改結束點 <<< */
     }
 };
 
