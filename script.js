@@ -1,5 +1,7 @@
 // ================== script.js : 入口點與核心互動邏輯 ==================
-// Version: 2025-12-28-v13-EventBinding
+// Version: 2026-CostOptimized-DetailsCache
+// 改動原因：於 updateResultUI() 新增 window.placeDetailsCache 記憶體快取，
+// 避免在「重複抽取」模式下抽到同一間店家時，重複呼叫高階計費的 PlacesService.getDetails()。
 
 window.onload = () => {
     try {
@@ -12,6 +14,7 @@ window.onload = () => {
         window.userRatings = window.userRatings || {};
         window.allSearchResults = window.allSearchResults || [];
         window.activeKeywordDict = window.activeKeywordDict || {};
+        window.placeDetailsCache = window.placeDetailsCache || {};
         /* <<< 修改結束點 <<< */
         window.canvas = document.getElementById('wheel');
         if(window.canvas) window.ctx = window.canvas.getContext('2d');
@@ -217,54 +220,66 @@ function updateResultUI(p) {
     window.currentStoreForMenu = p;
     document.getElementById('btnAiMenu').style.display = 'inline-block';
 
-    const service = new google.maps.places.PlacesService(document.createElement('div'));
-    service.getDetails({
-        placeId: p.place_id,
-        fields: ['name', 'website', 'url', 'formatted_phone_number', 'opening_hours']
-    }, (place, status) => {
-        if (status === google.maps.places.PlacesServiceStatus.OK) {
-            if (place.formatted_phone_number) {
-                document.getElementById('storePhone').innerText = `📞 ${place.formatted_phone_number}`;
-            }
-            const webBtn = document.getElementById('webLink');
-            if (place.website) {
-                webBtn.style.display = 'inline-block';
-                webBtn.href = place.website;
-            }
+    // [省錢優化] 改動原因：新增 Place Details 記憶體快取，重複抽到同一間店不再重複呼叫 getDetails API
+    window.placeDetailsCache = window.placeDetailsCache || {};
 
-            let statusHtml = "";
-            let isOpen = false;
+    const renderPlaceDetails = (place) => {
+        if (place.formatted_phone_number) {
+            document.getElementById('storePhone').innerText = `📞 ${place.formatted_phone_number}`;
+        }
+        const webBtn = document.getElementById('webLink');
+        if (place.website) {
+            webBtn.style.display = 'inline-block';
+            webBtn.href = place.website;
+        }
 
-            if (place.opening_hours) {
-                if (place.opening_hours.periods) {
-                    const manualCheck = checkOpenStatusManual(place.opening_hours.periods);
-                    if (manualCheck !== null) {
-                        isOpen = manualCheck;
-                    } else {
-                        isOpen = place.opening_hours.isOpen ? place.opening_hours.isOpen() : place.opening_hours.open_now;
-                    }
+        let statusHtml = "";
+        let isOpen = false;
+
+        if (place.opening_hours) {
+            if (place.opening_hours.periods) {
+                const manualCheck = checkOpenStatusManual(place.opening_hours.periods);
+                if (manualCheck !== null) {
+                    isOpen = manualCheck;
                 } else {
                     isOpen = place.opening_hours.isOpen ? place.opening_hours.isOpen() : place.opening_hours.open_now;
                 }
-
-                const nextStatus = calculateNextStatusTime(place.opening_hours);
-                
-                if (isOpen) {
-                    statusHtml = `<span style="color:#27ae60; font-weight:bold;">🟢 營業中</span>`;
-                    if (nextStatus) statusHtml += ` <span style="font-size:0.9em; color:#555;">・預計 ${nextStatus} 結束營業</span>`;
-                } else {
-                    statusHtml = `<span style="color:#c0392b; font-weight:bold;">🔴 休息中</span>`;
-                    if (nextStatus) statusHtml += ` <span style="font-size:0.9em; color:#555;">・預計 ${nextStatus} 開始營業</span>`;
-                }
             } else {
-                statusHtml = "營業時間未知";
+                isOpen = place.opening_hours.isOpen ? place.opening_hours.isOpen() : place.opening_hours.open_now;
             }
-            statusHtml += `<br><span style="font-size:0.8rem; color:#999; display:inline-block; margin-top:5px;">(營業時間僅供參考，請以商家實際狀況為準)</span>`;
-            document.getElementById('storeStatus').innerHTML = statusHtml;
+
+            const nextStatus = calculateNextStatusTime(place.opening_hours);
+            
+            if (isOpen) {
+                statusHtml = `<span style="color:#27ae60; font-weight:bold;">🟢 營業中</span>`;
+                if (nextStatus) statusHtml += ` <span style="font-size:0.9em; color:#555;">・預計 ${nextStatus} 結束營業</span>`;
+            } else {
+                statusHtml = `<span style="color:#c0392b; font-weight:bold;">🔴 休息中</span>`;
+                if (nextStatus) statusHtml += ` <span style="font-size:0.9em; color:#555;">・預計 ${nextStatus} 開始營業</span>`;
+            }
         } else {
-            document.getElementById('storeStatus').innerText = "無法取得詳細資訊";
+            statusHtml = "營業時間未知";
         }
-    });
+        statusHtml += `<br><span style="font-size:0.8rem; color:#999; display:inline-block; margin-top:5px;">(營業時間僅供參考，請以商家實際狀況為準)</span>`;
+        document.getElementById('storeStatus').innerHTML = statusHtml;
+    };
+
+    if (window.placeDetailsCache[p.place_id]) {
+        renderPlaceDetails(window.placeDetailsCache[p.place_id]);
+    } else {
+        const service = new google.maps.places.PlacesService(document.createElement('div'));
+        service.getDetails({
+            placeId: p.place_id,
+            fields: ['name', 'website', 'url', 'formatted_phone_number', 'opening_hours']
+        }, (place, status) => {
+            if (status === google.maps.places.PlacesServiceStatus.OK) {
+                window.placeDetailsCache[p.place_id] = place;
+                renderPlaceDetails(place);
+            } else {
+                document.getElementById('storeStatus').innerText = "無法取得詳細資訊";
+            }
+        });
+    }
 
     if(window.hitCounts[p.place_id] !== undefined) window.hitCounts[p.place_id]++;
     updateRatingUI(p.place_id);
