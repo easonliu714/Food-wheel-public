@@ -1,12 +1,88 @@
 // ================== maps_logic.js ==================
+// Version: 2026-CostOptimized (Cache + Anti-Query-Explosion)
 
-// 定義保守估計的速度常數 (單位：公尺/分鐘)
-// 步行 2.5 km/h = 2500m / 60min ≈ 41.66 m/min
-// 開車 25 km/h = 25000m / 60min = 416.66 m/min
 const CONSERVATIVE_SPEEDS = {
     WALKING: 41.66,
     DRIVING: 416.66
 };
+
+// 快取設定：搜尋結果快取 24 小時 (單位：毫秒)
+const SEARCH_CACHE_TTL = 24 * 60 * 60 * 1000;
+const SEARCH_CACHE_KEY = 'food_wheel_search_cache_v1';
+
+// 記錄上次解析的地址，避免重複呼叫 Geocoding API
+window.lastGeocodedAddress = "";
+// 精確路徑記憶體快取，避免重複呼叫 Distance Matrix API
+window.distanceCache = {};
+
+// 輔助函式：取得 Lat/Lng 數值 (相容 Google LatLng 物件與純物件)
+function getLatLngNums(loc) {
+    const lat = typeof loc.lat === 'function' ? loc.lat() : loc.lat;
+    const lng = typeof loc.lng === 'function' ? loc.lng() : loc.lng;
+    return { lat, lng };
+}
+
+// 輔助函式：產生搜尋快取 Key (座標四捨五入至小數點後 3 位，約 100m 內共用快取)
+function buildSearchCacheKey(location, keywordsRaw, searchMode, priceLevel, maxTime, transportMode) {
+    const { lat, lng } = getLatLngNums(location);
+    const latKey = lat.toFixed(3);
+    const lngKey = lng.toFixed(3);
+    const kwKey = keywordsRaw.trim().split(/\s+/).sort().join('_');
+    return `${latKey},${lngKey}|${kwKey}|${searchMode}|${priceLevel}|${maxTime}|${transportMode}`;
+}
+
+function getSearchCache(cacheKey) {
+    try {
+        const raw = localStorage.getItem(SEARCH_CACHE_KEY);
+        if (!raw) return null;
+        const cacheMap = JSON.parse(raw);
+        const entry = cacheMap[cacheKey];
+        if (!entry) return null;
+        if (Date.now() - entry.timestamp > SEARCH_CACHE_TTL) {
+            delete cacheMap[cacheKey];
+            localStorage.setItem(SEARCH_CACHE_KEY, JSON.stringify(cacheMap));
+            return null;
+        }
+        return entry.data;
+    } catch (e) {
+        return null;
+    }
+}
+
+function setSearchCache(cacheKey, results) {
+    try {
+        const raw = localStorage.getItem(SEARCH_CACHE_KEY);
+        let cacheMap = raw ? JSON.parse(raw) : {};
+        
+        // 僅保留精簡必要欄位，避免塞爆 localStorage
+        const slimResults = results.map(p => {
+            const loc = getLatLngNums(p.geometry.location);
+            return {
+                place_id: p.place_id,
+                name: p.name,
+                rating: p.rating,
+                user_ratings_total: p.user_ratings_total,
+                vicinity: p.vicinity,
+                formatted_address: p.formatted_address,
+                price_level: p.price_level,
+                opening_hours: p.opening_hours ? { open_now: p.opening_hours.open_now } : undefined,
+                geometry: { location: { lat: loc.lat, lng: loc.lng } }
+            };
+        });
+
+        // 限制最多保留 15 組快取，避免超出空間
+        const keys = Object.keys(cacheMap);
+        if (keys.length >= 15) {
+            keys.sort((a, b) => cacheMap[a].timestamp - cacheMap[b].timestamp);
+            delete cacheMap[keys[0]];
+        }
+
+        cacheMap[cacheKey] = { timestamp: Date.now(), data: slimResults };
+        localStorage.setItem(SEARCH_CACHE_KEY, JSON.stringify(cacheMap));
+    } catch (e) {
+        console.warn("無法寫入搜尋快取 (可能空間不足):", e);
+    }
+}
 
 window.initLocation = function() {
     if (typeof google === 'undefined') { console.warn("Maps API not loaded"); return; }
@@ -21,9 +97,13 @@ window.initLocation = function() {
             const geocoder = new google.maps.Geocoder();
             geocoder.geocode({ location: window.userCoordinates }, (results, status) => {
                 if (status === "OK" && results[0]) {
-                    if(addrInput) addrInput.value = results[0].formatted_address.replace(/^\d+\s*/, '').replace(/^台灣/, '');
+                    const simplified = results[0].formatted_address.replace(/^\d+\s*/, '').replace(/^台灣/, '');
+                    if(addrInput) addrInput.value = simplified;
+                    window.lastGeocodedAddress = simplified;
                 } else {
-                    if(addrInput) addrInput.value = `${window.userCoordinates.lat.toFixed(5)}, ${window.userCoordinates.lng.toFixed(5)}`;
+                    const coordStr = `${window.userCoordinates.lat.toFixed(5)}, ${window.userCoordinates.lng.toFixed(5)}`;
+                    if(addrInput) addrInput.value = coordStr;
+                    window.lastGeocodedAddress = coordStr;
                 }
             });
         },
@@ -36,8 +116,9 @@ window.handleSearch = function() {
     if (typeof google === 'undefined' || !google.maps) return alert("API 尚未載入");
     const addrInput = document.getElementById('currentAddress');
     const keywordsRaw = document.getElementById('keywordInput').value;
+    const currentAddrStr = addrInput.value.trim();
     
-    if (!addrInput.value) return alert("請輸入地址");
+    if (!currentAddrStr) return alert("請輸入地址");
     if (!keywordsRaw.trim()) return alert("請輸入關鍵字");
 
     window.resetGame(false); 
@@ -45,19 +126,25 @@ window.handleSearch = function() {
     if(spinBtn) { spinBtn.disabled = true; spinBtn.innerText = "資料載入中..."; }
     
     const searchBtn = document.querySelector('.search-btn');
-    searchBtn.innerText = "🔍 解析地址中...";
     searchBtn.disabled = true;
 
+    // [省錢優化] 若地址未變更且已有座標，直接跳過 Geocoding API
+    if (window.userCoordinates && currentAddrStr === window.lastGeocodedAddress) {
+        window.startSearch(window.userCoordinates, keywordsRaw);
+        return;
+    }
+
+    searchBtn.innerText = "🔍 解析地址中...";
     const geocoder = new google.maps.Geocoder();
-    geocoder.geocode({ address: addrInput.value }, (results, status) => {
+    geocoder.geocode({ address: currentAddrStr }, (results, status) => {
         if (status === "OK" && results[0]) {
             window.userCoordinates = results[0].geometry.location;
             
-            // 地址同步邏輯
             const formattedAddress = results[0].formatted_address;
             const simplifiedAddress = formattedAddress.replace(/^\d+\s*/, '').replace(/^台灣/, '');
             
-            addrInput.value = simplifiedAddress; 
+            addrInput.value = simplifiedAddress;
+            window.lastGeocodedAddress = simplifiedAddress;
             
             const detailDisplay = document.getElementById('detailedAddressDisplay');
             if (detailDisplay) { 
@@ -76,65 +163,55 @@ window.handleSearch = function() {
 
 window.startSearch = function(location, keywordsRaw) {
     const btn = document.querySelector('.search-btn');
-    btn.innerText = "☁️ 搜尋周邊店家...";
-
-    const service = new google.maps.places.PlacesService(document.createElement('div'));
     const priceLevel = parseInt(document.getElementById('priceLevel').value, 10);
     const transportMode = document.getElementById('transportMode').value;
     const maxTime = parseInt(document.getElementById('maxTime').value, 10);
     const searchMode = document.getElementById('searchMode').value;
-    
-    const splitKeywords = keywordsRaw.split(/\s+/).filter(k => k.length > 0);
-    let searchQueries = [...splitKeywords];
-    if (splitKeywords.length > 1) searchQueries.push(keywordsRaw);
+    const userMaxCount = parseInt(document.getElementById('resultCount').value, 10) || 20;
 
-    // 搜尋半徑寬鬆抓取，因為直線距離通常比路徑短，我們需要擴大範圍再過濾
-    let searchSpeed = (transportMode === 'DRIVING') ? 666 : 66; 
-    
-    let promises = [];
-    if (searchMode === 'nearby') {
-        searchQueries.forEach(keyword => {
-            let request = { location: location, rankBy: google.maps.places.RankBy.DISTANCE, keyword: keyword };
-            
-            // 設定 API 請求的價格區間 (第一道防線)
-            if (priceLevel !== -1) {
-                if (priceLevel === 1) {
-                    // $200以下: 包含 0 (免費) 與 1 (平價)
-                    request.maxPrice = 1;
-                } else {
-                    // 其他等級: 鎖定特定區間 (min=max)
-                    request.minPrice = priceLevel;
-                    request.maxPrice = priceLevel;
-                }
-            }
-
-            promises.push(window.fetchPlacesWithPagination(service, request, 3));
-        });
-    } else {
-        let steps = [];
-        for (let t = 5; t <= maxTime; t += 5) steps.push(t);
-        if (maxTime % 5 !== 0) steps.push(maxTime);
-        steps = [...new Set(steps)].sort((a,b)=>a-b);
-        searchQueries.forEach(keyword => {
-            steps.forEach(stepTime => {
-                let stepRadius = stepTime * searchSpeed;
-                if (stepRadius < 500) stepRadius = 500; 
-                let request = { location: location, radius: stepRadius, rankBy: google.maps.places.RankBy.PROMINENCE, keyword: keyword };
-                
-                // 設定 API 請求的價格區間 (第一道防線)
-                if (priceLevel !== -1) {
-                    if (priceLevel === 1) {
-                        request.maxPrice = 1;
-                    } else {
-                        request.minPrice = priceLevel;
-                        request.maxPrice = priceLevel;
-                    }
-                }
-
-                promises.push(window.fetchPlacesWithPagination(service, request, 3));
-            });
-        });
+    // [省錢優化] 1. 檢查本地快取
+    const cacheKey = buildSearchCacheKey(location, keywordsRaw, searchMode, priceLevel, maxTime, transportMode);
+    const cachedResults = getSearchCache(cacheKey);
+    if (cachedResults && cachedResults.length > 0) {
+        console.log("⚡ 命中本地快取，省下 Places API 呼叫！");
+        window.processResults(location, cachedResults, true);
+        return;
     }
+
+    btn.innerText = "☁️ 搜尋周邊店家...";
+    const service = new google.maps.places.PlacesService(document.createElement('div'));
+    
+    // [省錢優化] 2. 去除重複關鍵字，且不再額外附加合併字串查詢
+    const searchQueries = [...new Set(keywordsRaw.trim().split(/\s+/).filter(k => k.length > 0))];
+    
+    // [省錢優化] 3. 依目標數量動態決定分頁數 (20 家以內只查 1 頁，大幅省額度)
+    const maxPages = userMaxCount <= 20 ? 1 : 2;
+    const searchSpeed = (transportMode === 'DRIVING') ? 666 : 66;
+    const targetRadius = Math.max(500, maxTime * searchSpeed);
+
+    let promises = [];
+    searchQueries.forEach(keyword => {
+        let request = { location: location, keyword: keyword };
+
+        if (searchMode === 'nearby') {
+            request.rankBy = google.maps.places.RankBy.DISTANCE;
+        } else {
+            // [省錢優化] 4. 熱門模式改為單次目標半徑查詢，移除每 5 分鐘遞增的迴圈爆炸
+            request.radius = targetRadius;
+            request.rankBy = google.maps.places.RankBy.PROMINENCE;
+        }
+
+        if (priceLevel !== -1) {
+            if (priceLevel === 1) {
+                request.maxPrice = 1;
+            } else {
+                request.minPrice = priceLevel;
+                request.maxPrice = priceLevel;
+            }
+        }
+
+        promises.push(window.fetchPlacesWithPagination(service, request, maxPages));
+    });
 
     Promise.all(promises).then(resultsArray => {
         let combinedResults = [].concat(...resultsArray);
@@ -144,7 +221,9 @@ window.startSearch = function(location, keywordsRaw) {
             btn.disabled = false;
             return;
         }
-        window.processResults(location, combinedResults);
+        // 寫入快取
+        setSearchCache(cacheKey, combinedResults);
+        window.processResults(location, combinedResults, false);
     }).catch(err => {
         console.error(err);
         alert("搜尋錯誤: " + err);
@@ -153,7 +232,7 @@ window.startSearch = function(location, keywordsRaw) {
     });
 };
 
-window.fetchPlacesWithPagination = function(service, request, maxPages = 3) {
+window.fetchPlacesWithPagination = function(service, request, maxPages = 1) {
     return new Promise((resolve) => {
         let allResults = [];
         let pageCount = 0;
@@ -174,17 +253,16 @@ window.fetchPlacesWithPagination = function(service, request, maxPages = 3) {
 };
 
 // 方案 B：本地計算直線距離與保守耗時
-window.processResults = function(origin, results) {
+window.processResults = function(origin, results, isFromCache = false) {
     const btn = document.querySelector('.search-btn');
     const userMaxCount = parseInt(document.getElementById('resultCount').value, 10);
     const transportMode = document.getElementById('transportMode').value;
     const maxTime = parseInt(document.getElementById('maxTime').value, 10);
     const searchMode = document.getElementById('searchMode').value;
     const minRating = parseFloat(document.getElementById('minRating').value) || 0;
-    
-    // [修正] 取得使用者設定的價格區間
     const priceLevel = parseInt(document.getElementById('priceLevel').value, 10);
 
+    const originLatLng = new google.maps.LatLng(getLatLngNums(origin));
     const uniqueIds = new Set();
     let filtered = [];
 
@@ -193,28 +271,18 @@ window.processResults = function(origin, results) {
     results.forEach(p => {
         if (!uniqueIds.has(p.place_id)) {
             uniqueIds.add(p.place_id);
-            const loc = p.geometry.location;
+            const locObj = new google.maps.LatLng(getLatLngNums(p.geometry.location));
             
-            // 1. 計算直線距離
-            const distanceMeters = google.maps.geometry.spherical.computeDistanceBetween(origin, loc);
-            
-            // 2. 計算保守預估時間
+            const distanceMeters = google.maps.geometry.spherical.computeDistanceBetween(originLatLng, locObj);
             const conservativeDurationMins = Math.ceil(distanceMeters / speedPerMin);
 
-            // 3. 篩選 (時間 & 評分)
             const currentRating = p.rating || 0;
             if (currentRating < minRating) return;
 
-            // [新增] 價格雙重過濾 (第二道防線：Client-side Filtering)
-            // 即使 API 可能漏放不符條件的資料，這裡會再次嚴格檢查
             if (priceLevel !== -1 && p.price_level !== undefined) {
                 if (priceLevel === 1) {
-                    // 使用者選 $200以下 (Level 1)
-                    // 若店家 > 1 (如 Level 2, 3, 4)，則移除
                     if (p.price_level > 1) return;
                 } else {
-                    // 使用者選特定區間 (如 Level 2)
-                    // 若店家等級不等於設定值，則移除
                     if (p.price_level !== priceLevel) return;
                 }
             }
@@ -222,11 +290,8 @@ window.processResults = function(origin, results) {
             if (conservativeDurationMins <= maxTime) {
                 p.geometryDistance = distanceMeters;
                 p.conservativeDurationMins = conservativeDurationMins;
-                
-                // 簡潔顯示
                 p.displayDistanceText = (distanceMeters / 1000).toFixed(1) + " km";
                 p.displayDurationText = conservativeDurationMins + " 分";
-                
                 filtered.push(p);
             }
         }
@@ -239,22 +304,19 @@ window.processResults = function(origin, results) {
         return;
     }
 
-    // 排序
     if (searchMode === 'nearby') {
         filtered.sort((a, b) => a.geometryDistance - b.geometryDistance);
     }
 
-    // 截斷數量
     window.allSearchResults = filtered.slice(0, userMaxCount);
-    
-    // 初始化輪盤數據
     window.eliminatedIds.clear(); 
     window.hitCounts = {};
     window.allSearchResults.forEach(p => window.hitCounts[p.place_id] = 0);
 
     if (typeof window.refreshWheelData === 'function') {
         window.refreshWheelData();
-        btn.innerText = `搜尋完成 (共 ${window.places.length} 間)`;
+        const cacheTag = isFromCache ? " ⚡快取" : "";
+        btn.innerText = `搜尋完成 (共 ${window.places.length} 間${cacheTag})`;
         btn.disabled = false;
     } else {
         console.error("Critical: refreshWheelData not found!");
@@ -262,13 +324,27 @@ window.processResults = function(origin, results) {
     }
 };
 
-// 取得單一店家的精確路徑 (供 script.js 在中獎後呼叫)
+// 取得單一店家的精確路徑 (含快取機制)
 window.getDistances = function(origin, destinations, mode) {
     return new Promise((resolve, reject) => {
+        const dest = destinations[0];
+        const { lat, lng } = getLatLngNums(origin);
+        const cacheKey = `${lat.toFixed(3)},${lng.toFixed(3)}|${dest.place_id}|${mode}`;
+
+        if (window.distanceCache[cacheKey]) {
+            const cached = window.distanceCache[cacheKey];
+            dest.realDistanceText = cached.realDistanceText;
+            dest.realDurationText = cached.realDurationText;
+            dest.realDurationMins = cached.realDurationMins;
+            return resolve([dest]);
+        }
+
         const service = new google.maps.DistanceMatrixService();
-        const destLocs = destinations.map(d => d.geometry.location);
+        const destLocs = destinations.map(d => new google.maps.LatLng(getLatLngNums(d.geometry.location)));
+        const originLatLng = new google.maps.LatLng({ lat, lng });
+
         service.getDistanceMatrix({
-            origins: [origin],
+            origins: [originLatLng],
             destinations: destLocs,
             travelMode: google.maps.TravelMode[mode],
             unitSystem: google.maps.UnitSystem.METRIC,
@@ -283,6 +359,11 @@ window.getDistances = function(origin, destinations, mode) {
                         p.realDistanceText = el.distance.text;
                         p.realDurationText = el.duration.text;
                         p.realDurationMins = Math.ceil(el.duration.value / 60);
+                        window.distanceCache[cacheKey] = {
+                            realDistanceText: p.realDistanceText,
+                            realDurationText: p.realDurationText,
+                            realDurationMins: p.realDurationMins
+                        };
                         processed.push(p);
                     }
                 }
