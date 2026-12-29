@@ -1,5 +1,9 @@
 // ================== ui_control.js : 介面控制與 API 驗證 ==================
-// Version: 2025-12-28-v13-SortFilter
+// Version: 2026-BugFix-CacheSync
+// 改動原因：
+// 1. 移除 refreshWheelData() 中重複呼叫 initResultList() 的冗餘渲染。
+// 2. 修正 validateGeminiKey() 與 testSelectedGeminiModel() 遇到遮罩字串 '●●●●●●●●' 時無法讀取已存金鑰的 Bug。
+// 3. 於 resetApiKey() 同步清除新版搜尋快取 (food_wheel_search_cache_v1)。
 
 // 狀態變數：商家列表排序狀態
 window.storeSortState = { key: null, asc: true };
@@ -258,7 +262,9 @@ window.resetApiKey = function() {
         localStorage.removeItem('food_wheel_gemini_key');
         localStorage.removeItem('food_wheel_user_ratings');
         localStorage.removeItem('food_wheel_menus'); 
-        localStorage.removeItem('food_wheel_custom_keywords'); 
+        localStorage.removeItem('food_wheel_custom_keywords');
+        // 改動原因：同步清除搜尋結果快取
+        localStorage.removeItem('food_wheel_search_cache_v1');
         location.reload();
     }
 };
@@ -313,7 +319,7 @@ window.enableSpinButton = function(count) {
     }
 };
 
-// [MODIFIED] 修改: 加入「營業中」過濾邏輯
+// [MODIFIED] 改動原因：移除重複呼叫 initResultList(window.places)，僅保留 filteredBase 渲染列表
 window.refreshWheelData = function() {
     const filterDislikeEl = document.getElementById('filterDislike');
     const filterDislike = filterDislikeEl ? filterDislikeEl.checked : false;
@@ -321,7 +327,6 @@ window.refreshWheelData = function() {
     const boostLikeEl = document.getElementById('boostLike');
     const boostLike = boostLikeEl ? boostLikeEl.checked : false;
 
-    // 新增：讀取營業中 Checkbox
     const filterOpenEl = document.getElementById('filterOpen');
     const filterOpen = filterOpenEl ? filterOpenEl.checked : false;
     
@@ -329,9 +334,6 @@ window.refreshWheelData = function() {
         if (window.eliminatedIds.has(p.place_id)) return false;
         if (filterDislike && window.userRatings[p.place_id] === 'dislike') return false;
         
-        // 營業中過濾邏輯：
-        // 若勾選，且商家有 opening_hours 資訊，且 open_now 為 false (明確休息中)，則濾除
-        // 若 open_now 為 undefined 或 true，則保留 (因為 undefined 代表未知)
         if (filterOpen && p.opening_hours && p.opening_hours.open_now === false) {
             return false;
         }
@@ -353,14 +355,7 @@ window.refreshWheelData = function() {
         searchBtn.innerText = `搜尋完成 (共 ${uniqueCount} 間)`;
     }
 
-    // 重新繪製列表 (傳入過濾後的結果)
-    window.initResultList(window.places); 
-    // 注意：initResultList 現在會渲染所有傳入的 places，但轉盤邏輯需要 window.places 
-    // 為了列表顯示正確 (不重複顯示 Boost 的店家)，這裡最好只傳入 filteredBase
-    // 但因為排序功能可能需要操作，我們統一重新渲染
-    // 修正：列表不應該顯示重複的 boost 項目，轉盤才需要
     window.initResultList(filteredBase);
-
     window.drawWheel();
     window.enableSpinButton(window.places.length);
 };
@@ -395,22 +390,19 @@ window.drawWheel = function() {
     });
 };
 
-// [MODIFIED] 修改: 新增表頭排序功能與箭頭顯示
 window.initResultList = function(list) {
     const tbody = document.querySelector('#resultsTable tbody');
     const thead = document.querySelector('#resultsTable thead tr');
     if(!tbody) return;
     
-    // 輔助函式：產生排序箭頭
     const getArrow = (key) => {
         if (window.storeSortState.key === key) {
             return window.storeSortState.asc ? '▲' : '▼';
         }
-        return '<span style="color:#ddd; font-size:0.8em;">▼</span>'; // 預設灰色
+        return '<span style="color:#ddd; font-size:0.8em;">▼</span>';
     };
 
     if(thead) {
-        // 為每個 TH 加入 onclick 事件
         thead.innerHTML = `
             <th onclick="window.sortStores('name')" style="cursor:pointer;">店名 ${getArrow('name')}</th>
             <th onclick="window.sortStores('rating')" style="cursor:pointer;">星評 ${getArrow('rating')}</th>
@@ -431,8 +423,6 @@ window.initResultList = function(list) {
 
     list.forEach(p => {
         const isEliminated = window.eliminatedIds.has(p.place_id);
-        // 注意：這裡的 list 已經是被 refreshWheelData 過濾過的，所以不需要再判斷 filterDislike
-        // 但如果傳入的是原始 list (例如首次搜尋)，則可能需要樣式處理，不過為了簡化，我們假設外部已處理
         
         const tr = document.createElement('tr');
         tr.id = `row-${p.place_id}`; 
@@ -473,7 +463,6 @@ window.initResultList = function(list) {
     });
 };
 
-// [MODIFIED] 新增：商家列表排序邏輯
 window.sortStores = function(key) {
     if (window.storeSortState.key === key) {
         window.storeSortState.asc = !window.storeSortState.asc;
@@ -508,7 +497,7 @@ window.sortStores = function(key) {
         return window.storeSortState.asc ? (valA - valB) : (valB - valA);
     });
 
-    window.refreshWheelData(); // 重新整理列表與轉盤
+    window.refreshWheelData();
 };
 
 window.openMenuFromList = function(placeId) {
@@ -520,9 +509,13 @@ window.openMenuFromList = function(placeId) {
     }
 };
 
+// [MODIFIED] 改動原因：支援讀取已儲存的遮罩金鑰 ('●●●●●●●●')
 window.validateGeminiKey = async function() {
-    const key = document.getElementById('userGeminiKey').value.trim();
-    if(!key) return alert("請輸入 Gemini API Key");
+    let key = document.getElementById('userGeminiKey').value.trim();
+    if (key === '●●●●●●●●') {
+        key = localStorage.getItem('food_wheel_gemini_key') || '';
+    }
+    if (!key) return alert("請輸入 Gemini API Key");
     
     const btn = document.getElementById('btnValidateGemini');
     const orgText = btn.innerText;
@@ -563,10 +556,14 @@ window.validateGeminiKey = async function() {
     }
 };
 
+// [MODIFIED] 改動原因：支援讀取已儲存的遮罩金鑰 ('●●●●●●●●')
 window.testSelectedGeminiModel = async function() {
-    const key = document.getElementById('userGeminiKey').value.trim();
+    let key = document.getElementById('userGeminiKey').value.trim();
+    if (key === '●●●●●●●●') {
+        key = localStorage.getItem('food_wheel_gemini_key') || '';
+    }
     const model = document.getElementById('geminiModelSelect').value;
-    if(!key || !model) return alert("請先輸入 Key 並載入模型");
+    if (!key || !model) return alert("請先輸入 Key 並載入模型");
     alert(`正在測試 ${model} ...`);
     try {
         const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`, {
